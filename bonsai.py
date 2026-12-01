@@ -76,15 +76,13 @@ def plants_for_session(actual_min: float, completed: bool) -> int:
     return max(1, int(actual_min // 30))
 
 
-def plant_trail(progress: float, emoji: str, stopped: bool = False) -> str:
-    """A row of 4 spots that fill with sprouts as the session runs; the last spot is the tag's plant.
-    A stopped session wilts the newest sprout."""
-    filled = max(1, sum(progress >= at for at in (0, 0.25, 0.5, 0.9)))
+def plant_trail(progress: float, emoji: str) -> str:
+    """A row of 4 dots that fill with sprouts as the session runs; the last spot becomes the
+    tag's plant only when the session finishes. Stopping just freezes the row."""
+    filled = sum(progress >= at for at in (0.25, 0.5, 0.75, 1.0))
     spots = ["🌱"] * filled + ["·"] * (4 - filled)
     if filled == 4:
         spots[3] = emoji
-    if stopped:
-        spots[filled - 1] = "🥀"
     return " ".join(spots)
 
 
@@ -241,6 +239,11 @@ def last_session(conn) -> dict | None:
     return dict(zip(SESSION_COLS, row)) if row else None
 
 
+def get_session(conn, session_id: int) -> dict | None:
+    row = conn.execute(f"SELECT {', '.join(SESSION_COLS)} FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    return dict(zip(SESSION_COLS, row)) if row else None
+
+
 def delete_session(conn, session_id: int) -> None:
     conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
     conn.commit()
@@ -268,6 +271,11 @@ def hours(sessions: list[dict], group: str | None = None) -> float:
     return sum(s["actual_min"] for s in sessions if match(s["tag"])) / 60
 
 
+def grows_plants(s: dict) -> bool:
+    """`bonsai log` sessions count toward hours but never plant."""
+    return bool(s["completed"]) and s["source"] != "manual"
+
+
 def day_plants(sessions: list[dict]) -> list[tuple[str, int]]:
     return [(s["tag"], plants_for_session(s["actual_min"], s["completed"])) for s in sessions]
 
@@ -292,7 +300,7 @@ def timer_view(tag: str, emoji: str, remaining: float, total: float, stopped: bo
             Text(""),
             ProgressBar(total=total, completed=total - remaining, width=40, complete_style=color),
             Text(""),
-            Text(plant_trail(progress, emoji, stopped)),
+            Text(plant_trail(progress, emoji)),
         ),
         title="bonsai", subtitle=None if stopped else "q to stop", expand=False, padding=(1, 4),
     )
@@ -484,13 +492,13 @@ def cmd_start(conn, args) -> int:
     if completed and not focused:
         conn.execute("UPDATE sessions SET completed = 0 WHERE id = ?", (row_id,))
         conn.commit()
-        console.print(f"🥀 {escape(tag)}: {actual:.0f} min logged, no plant this time.")
+        console.print(f"{escape(tag)}: {actual:.0f} min logged, no plant this time.")
         return 0
     if completed:
         n = plants_for_session(actual, True)
         console.print(f"{emoji} {escape(tag)}: {actual:.0f} min done, {n} plant{'s' * (n != 1)} planted.")
     else:
-        console.print(f"🥀 {escape(tag)}: stopped after {round(actual)} of {minutes} min. Nothing planted.")
+        console.print(f"{escape(tag)}: stopped after {round(actual)} of {minutes} min. Nothing planted.")
     return 0
 
 
@@ -527,8 +535,8 @@ def cmd_today(conn, args) -> int:
         return 0
     for s in sessions:
         status = {"manual": "logged"}.get(s["source"], "done" if s["completed"] else session_status(s))
-        console.print(f"  {s['start'][11:16]}  {emoji_for(s['tag'], tags)} {escape(s['tag'])}"
-                      f"  {s['actual_min']:.0f} min  {status}")
+        console.print(f"  {s['start'][11:16]}–{s['end'][11:16]}  {emoji_for(s['tag'], tags)} {escape(s['tag'])}"
+                      f"  {s['actual_min']:.0f} min  {status}  [dim]#{s['id']}[/]")
     console.print()
     for tag in dict.fromkeys(s["tag"] for s in sessions):
         h = hours(sessions, tag)
@@ -536,39 +544,32 @@ def cmd_today(conn, args) -> int:
         console.print(f"  {emoji_for(tag, tags)} {escape(tag)}  [{color}]{h * 60:.0f} min ({h:.1f}h)[/]")
     console.print(f"  [{WORK_COLOR}]work {hours(sessions, 'work'):.1f}h[/]"
                   f"  [{LIFE_COLOR}]life {hours(sessions, 'life'):.1f}h[/]")
-    row = garden_row(day_plants([s for s in sessions if s["completed"]]), tags)
+    row = garden_row(day_plants([s for s in sessions if grows_plants(s)]), tags)
     console.print()
     console.print(f"  {row or 'nothing planted yet'}", soft_wrap=True)
     return 0
 
 
-def cmd_week(conn, args) -> int:
+def cmd_work(conn, args) -> int:
     console = make_console()
     monday, sunday = week_bounds(date.today())
     if args.last:
         monday, sunday = monday - timedelta(days=7), sunday - timedelta(days=7)
     sessions = fetch_sessions(conn, monday, sunday)
-    life_tags = list(dict.fromkeys(s["tag"] for s in sessions if s["tag"] != "work")) if args.detail else []
 
-    table = Table(title=f"Week {monday:%Y-%m-%d} – {sunday:%Y-%m-%d}", box=box.SIMPLE_HEAD)
+    console.print(f"[bold]Week[/bold] {monday:%Y-%m-%d} – {monday + timedelta(days=4):%Y-%m-%d}")
+    table = Table(box=box.SIMPLE_HEAD)
     table.add_column("Day")
     table.add_column("Work", justify="right", style=WORK_COLOR)
-    table.add_column("Life", justify="right", style=LIFE_COLOR)
-    for tag in life_tags:
-        table.add_column(tag, justify="right", style=LIFE_COLOR)
-
-    def cells(ss):
-        return [f"{hours(ss, 'work'):.1f}", f"{hours(ss, 'life'):.1f}"] + [
-            f"{hours(ss, t):.1f}" for t in life_tags]
-
-    for i in range(7):
+    for i in range(5):  # weekdays only; weekend work still counts in the total
         d = monday + timedelta(days=i)
-        table.add_row(f"{d:%a %Y-%m-%d}", *cells([s for s in sessions if session_date(s["start"]) == d]))
+        day = [s for s in sessions if session_date(s["start"]) == d]
+        table.add_row(f"{d:%a %Y-%m-%d}", f"{hours(day, 'work'):.1f}")
+    work_h = hours(sessions, "work")
     table.add_section()
-    table.add_row("Total", *cells(sessions))
+    table.add_row("Total", f"{work_h:.1f}")
     console.print(table)
 
-    work_h = hours(sessions, "work")
     filled = min(WORK_CAP_H, round(work_h))
     bar = "█" * filled + "░" * (WORK_CAP_H - filled)
     console.print(f"Work {work_h:.1f}h / {WORK_CAP_H}h  [{bar_color(work_h)}]{bar}[/]")
@@ -579,7 +580,7 @@ def cmd_garden(conn, args) -> int:
     console = make_console()
     today = date.today()
     all_sessions = fetch_sessions(conn)
-    done = [s for s in all_sessions if s["completed"]]
+    done = [s for s in all_sessions if grows_plants(s)]
     dates = {session_date(s["start"]) for s in done}
     total_plants = sum(n for _, n in day_plants(done))
     tags = get_tags(conn)
@@ -596,7 +597,7 @@ def cmd_garden(conn, args) -> int:
     for i in range(7):
         d = first + timedelta(days=i)
         day = [s for s in sessions if session_date(s["start"]) == d]
-        row = garden_row(day_plants([s for s in day if s["completed"]]), tags)
+        row = garden_row(day_plants([s for s in day if grows_plants(s)]), tags)
         table.add_row(f"{d:%a %Y-%m-%d}", row)
     console.print(table)
     return 0
@@ -626,10 +627,16 @@ def cmd_tag(conn, args) -> int:
 
 
 def cmd_undo(conn, args) -> int:
-    s = last_session(conn)
-    if s is None:
-        print("No sessions to undo.")
-        return 0
+    if args.id is not None:
+        s = get_session(conn, args.id)
+        if s is None:
+            print(f"No session #{args.id}.")
+            return 1
+    else:
+        s = last_session(conn)
+        if s is None:
+            print("No sessions to undo.")
+            return 0
     status = "completed" if s["completed"] else session_status(s)
     print(f"#{s['id']}  {s['start'][:16].replace('T', ' ')}  {s['tag']}"
           f"  {s['actual_min']:.0f} of {s['planned_min']} min  {status}  ({s['source']})")
@@ -698,9 +705,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("today", help="today's sessions and garden row")
 
-    p = sub.add_parser("week", help="hours per day this week")
+    p = sub.add_parser("work", help="work hours per day this week vs the 40h cap")
     p.add_argument("--last", action="store_true", help="previous Mon–Sun week")
-    p.add_argument("--detail", action="store_true", help="one column per life tag")
 
     sub.add_parser("garden", help="last 4 weeks as a garden")
 
@@ -715,7 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?")
     p.add_argument("emoji", nargs="?")
 
-    sub.add_parser("undo", help="delete the most recent session")
+    p = sub.add_parser("undo", help="delete the most recent session, or one by #id from `today`")
+    p.add_argument("id", nargs="?", type=int)
 
     p = sub.add_parser("export", help="CSV of all sessions")
     p.add_argument("file", nargs="?")
@@ -725,7 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {
-    "start": cmd_start, "today": cmd_today, "week": cmd_week, "garden": cmd_garden,
+    "start": cmd_start, "today": cmd_today, "work": cmd_work, "garden": cmd_garden,
     "log": cmd_log, "tag": cmd_tag, "undo": cmd_undo, "export": cmd_export,
     "test-ding": cmd_test_ding,
 }

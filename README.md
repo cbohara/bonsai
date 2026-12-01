@@ -42,11 +42,11 @@ bonsai                    # repeat the last one
 
 ```sh
 bonsai today                  # today's sessions
-bonsai week                   # hours this week
+bonsai work                   # work hours this week vs 40h
 bonsai tag writing 🌻         # pick a life tag's plant
 bonsai log w 30 --at 14:00    # add one I forgot
 bonsai log w --start 9:00 --end 11:30   # or give the times
-bonsai undo                   # delete the last one
+bonsai undo [id]              # delete the last one, or #id from today
 bonsai export                 # CSV of everything
 ```
 

@@ -15,9 +15,9 @@ YESTERDAY = TODAY - timedelta(days=1)
 MONDAY = TODAY - timedelta(days=TODAY.weekday())
 
 
-def _week_args(d):
-    """`week` args whose output contains day d (d is this week or last)."""
-    return ["week"] if d >= MONDAY else ["week", "--last"]
+def _work_args(d):
+    """`work` args whose output contains day d (d is this week or last)."""
+    return ["work"] if d >= MONDAY else ["work", "--last"]
 
 
 def _totals_line(out):
@@ -27,9 +27,10 @@ def _totals_line(out):
 
 
 # --- 11 ------------------------------------------------------------------
-def test_tag_command_set_is_retroactive(cli, rows, tags, day_row, capsys):
+def test_tag_command_set_is_retroactive(cli, rows, tags, add_session, day_row, capsys):
     assert cli.run(["log", "writing", "30", "--date", TODAY.isoformat(), "--at", "09:00"]) == 0
     assert tags()["writing"] == "🍄"  # first default
+    add_session("writing", TODAY, "10:00")  # a timer session, so the garden has a plant
 
     assert cli.run(["tag", "writing", "🌻"]) == 0
     assert tags()["writing"] == "🌻"
@@ -139,7 +140,7 @@ def test_start_writes_row_and_dings_caffeinate_first(cli):
 
 
 # --- 15 ------------------------------------------------------------------
-def test_log_yesterday_shows_in_week(cli, rows, day_row, capsys):
+def test_log_yesterday_shows_in_work(cli, rows, day_row, capsys):
     assert cli.run(["log", "learning", "30", "--date", YESTERDAY.isoformat()]) == 0
     assert [p.strip() for p in cli.prompts] == ['New tag "learning"? [y/N]']
     (row,) = rows()
@@ -149,9 +150,13 @@ def test_log_yesterday_shows_in_week(cli, rows, day_row, capsys):
     assert row["start"][:10] == YESTERDAY.isoformat()
     capsys.readouterr()
 
-    cli.run(_week_args(YESTERDAY))
-    line = day_row(capsys.readouterr().out, YESTERDAY, weekday_ok=True)
-    assert line is not None and "0.5" in line
+    last_weekday = bonsai.prev_weekday(TODAY)  # `work` shows Mon–Fri rows only
+    assert cli.run(["log", "work", "45", "--date", last_weekday.isoformat()]) == 0
+    capsys.readouterr()
+
+    cli.run(_work_args(last_weekday))
+    line = day_row(capsys.readouterr().out, last_weekday, weekday_ok=True)
+    assert line is not None and "0.8" in line and "0.5" not in line  # work only
 
 
 
@@ -243,6 +248,41 @@ def test_undo_last_only_empty(cli, rows, capsys):
     assert rows() == []
 
 
+def test_undo_by_id_deletes_that_session_only(cli, rows):
+    _three_sessions(cli)
+    before = rows()
+    cli.answer = True
+    assert cli.run(["undo", str(before[0]["id"])]) == 0
+    assert rows() == before[1:]
+
+
+def test_undo_by_id_declined_keeps_it(cli, rows):
+    _three_sessions(cli)
+    before = rows()
+    cli.answer = False
+    cli.run(["undo", str(before[0]["id"])])
+    assert rows() == before
+
+
+def test_undo_unknown_id(cli, rows, capsys):
+    _three_sessions(cli)
+    before = rows()
+    cli.prompts.clear()
+    capsys.readouterr()
+    assert cli.run(["undo", "9999"]) == 1
+    assert "9999" in capsys.readouterr().out
+    assert cli.prompts == [] and rows() == before
+
+
+def test_today_shows_session_ids(cli, rows, capsys):
+    cli.run(["log", "work", "30", "--date", TODAY.isoformat(), "--at", "09:00"])
+    capsys.readouterr()
+    cli.run(["today"])
+    (row,) = rows()
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if "09:00" in ln)
+    assert f"#{row['id']}" in line
+
+
 # --- 18 ------------------------------------------------------------------
 HEADER = ["id", "tag", "start", "end", "planned_min", "actual_min", "completed", "source"]
 
@@ -265,10 +305,10 @@ def test_export_csv(cli, rows, add_session, tmp_path, capsys):
     csv_hours = sum(float(r["actual_min"]) for r in body) / 60
     assert csv_hours == pytest.approx(132 / 60)
     capsys.readouterr()
-    cli.run(["week"])
+    cli.run(["work"])
     totals = _totals_line(capsys.readouterr().out)
-    # work 102 min = 1.7h, life 30 min = 0.5h; 1.7 + 0.5 == CSV hours
-    assert any("1.7" in ln and "0.5" in ln for ln in totals)
+    # work 102 min = 1.7h; the other 30 min is learning, which `work` leaves out
+    assert any("1.7" in ln for ln in totals)
 
 
 def test_export_csv_default_path(cli):
@@ -302,41 +342,43 @@ def two_weeks(add_session):
     add_session("writing", LAST_WED, "13:00", actual_min=90, emoji="🌻")
 
 
-def test_week_last_and_detail_this_week(two_weeks, cli, day_row, capsys):
-    assert cli.run(["week"]) == 0
+def test_work_this_week(two_weeks, cli, day_row, capsys):
+    assert cli.run(["work"]) == 0
     out = capsys.readouterr().out
-    for i in range(7):
+    for i in range(5):
         assert day_row(out, MONDAY + timedelta(days=i), weekday_ok=True) is not None, i
     mon = day_row(out, MONDAY, weekday_ok=True)
-    assert "1.0" in mon and "0.5" in mon
+    assert "1.0" in mon and "0.5" not in mon  # work only, no life column
     assert "0.3" in day_row(out, MONDAY + timedelta(days=1), weekday_ok=True)  # incomplete counts
-    assert any("1.3" in ln and "0.5" in ln for ln in _totals_line(out))
-    assert "40" in out
+    assert any("1.3" in ln for ln in _totals_line(out))
+    assert not any("0.5" in ln for ln in _totals_line(out))
+    assert "40" in out and "Life" not in out
     assert "learning" not in out and "writing" not in out  # no per-tag columns by default
 
 
-def test_week_last_and_detail_last(two_weeks, cli, day_row, capsys):
-    assert cli.run(["week", "--last"]) == 0
+def test_work_last_week(two_weeks, cli, day_row, capsys):
+    assert cli.run(["work", "--last"]) == 0
     out = capsys.readouterr().out
-    for i in range(7):
+    for i in range(5):
         assert day_row(out, LAST_MON + timedelta(days=i), weekday_ok=True) is not None, i
     wed = day_row(out, LAST_WED, weekday_ok=True)
-    assert "2.0" in wed and "1.5" in wed
-    assert any("2.0" in ln and "1.5" in ln for ln in _totals_line(out))
+    assert "2.0" in wed and "1.5" not in wed
+    assert any("2.0" in ln for ln in _totals_line(out))
     assert not any("1.3" in ln for ln in _totals_line(out))
 
 
-def test_week_last_and_detail_detail(two_weeks, cli, capsys):
-    assert cli.run(["week", "--detail"]) == 0
+def test_work_shows_weekdays_only_but_totals_the_weekend(two_weeks, add_session, cli, day_row, capsys):
+    add_session("work", LAST_MON + timedelta(days=5), "10:00", actual_min=30)  # Saturday
+    assert cli.run(["work", "--last"]) == 0
     out = capsys.readouterr().out
-    assert "learning" in out and "writing" not in out
+    for i in (5, 6):
+        assert day_row(out, LAST_MON + timedelta(days=i), weekday_ok=True) is None, i
+    assert any("2.5" in ln for ln in _totals_line(out))  # Wed 2.0 + Sat 0.5
 
 
-def test_week_last_and_detail_combined(two_weeks, cli, day_row, capsys):
-    assert cli.run(["week", "--last", "--detail"]) == 0
-    out = capsys.readouterr().out
-    assert "writing" in out and "learning" not in out
-    assert "2.0" in day_row(out, LAST_WED, weekday_ok=True)
+@pytest.mark.parametrize("argv", [["work", "--detail"], ["week"]])
+def test_work_replaces_week_and_drops_detail(argv, cli):
+    assert cli.run(argv) == 2
 
 
 # --- 20 ------------------------------------------------------------------
@@ -351,8 +393,8 @@ def test_today_output(cli, add_session, capsys):
     row = [ln for ln in out.splitlines() if "🌵 🌵   🍄 🍄" in ln]
     assert row, out
     assert row[0].count("🌵") == 2 and row[0].count("🍄") == 2
-    for t in ("09:00", "11:00", "13:00"):
-        assert t in out  # each of today's sessions is listed
+    for t in ("09:00–10:00", "11:00–11:30", "13:00–13:15"):
+        assert t in out  # each of today's sessions is listed with start and end
     learning_lines = [ln for ln in out.splitlines() if "learning" in ln]
     assert any(re.search(r"(?<![\d.])(45|0\.8|0\.75)(?![\d])", ln) for ln in learning_lines)
 
@@ -405,6 +447,26 @@ def test_garden_output(cli, add_session, day_row, freeze_today, capsys):
     assert lines.index(leg) < lines.index(day_lines[0])  # legend sits at the top
     assert re.search(r"🍄\s+learning", leg) and re.search(r"🌻\s+writing", leg)
     assert leg.index("🌵") < min(leg.index("🍄"), leg.index("🌻"))
+
+
+def test_logged_sessions_do_not_plant(cli, add_session, day_row, freeze_today, capsys):
+    wed = date(2026, 11, 25)
+    freeze_today(wed)
+    add_session("work", wed, "09:00", actual_min=60, source="timer")
+    add_session("work", wed, "11:00", actual_min=60, source="manual")
+    add_session("work", wed, "13:00", actual_min=60, source="toggl")
+    add_session("work", wed - timedelta(days=1), actual_min=60, source="manual")  # no streak day
+
+    assert cli.run(["garden"]) == 0
+    out = capsys.readouterr().out
+    assert day_row(out, wed, plants_only=True).count("🌵") == 4  # timer 2 + toggl 2, manual 0
+    assert "🌵" not in (day_row(out, wed - timedelta(days=1), plants_only=True) or "")
+    assert re.search(r"streak 1\b", out) and re.search(r"\b4 plants", out), out
+
+    assert cli.run(["today"]) == 0
+    out = capsys.readouterr().out
+    assert [ln for ln in out.splitlines() if ln.strip() == "🌵 🌵 🌵 🌵"], out
+    assert "3.0h" in out  # logged hours still count
 
 
 # --- 22 ------------------------------------------------------------------

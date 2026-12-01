@@ -50,15 +50,18 @@ def test_not_focused_session_keeps_hours_drops_plant(cli, rows, capsys):
     assert row["actual_min"] == row["planned_min"] == 30
     assert row["source"] == "timer"
     assert cli.ding_calls == [("work", 30)]
-    assert "planted" not in capsys.readouterr().out.replace("Nothing planted", "")
+    out = capsys.readouterr().out
+    assert "planted" not in out.replace("Nothing planted", "")
+    assert "🥀" not in out
 
 
-def test_stopped_early_skips_focus_check(cli, rows):
+def test_stopped_early_skips_focus_check(cli, rows, capsys):
     cli.completed = False
     cli.elapsed_s = 10 * 60
     assert cli.run(["start", "work", "30"]) == 0
     assert "focus" not in cli.events
     assert rows()[0]["completed"] == 0
+    assert "🥀" not in capsys.readouterr().out
 
 
 def test_row_saved_before_focus_question(cli, rows, monkeypatch):
