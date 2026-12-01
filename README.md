@@ -6,13 +6,13 @@ A focus timer for my Mac's terminal. It dings in my headphones, tracks where my 
 $ bonsai start work 30
 ```
 
-![bonsai timer](docs/img/timer.svg?v=2)
+![bonsai timer](docs/img/timer.svg?v=3)
 
 ```
 $ bonsai garden
 ```
 
-![bonsai garden](docs/img/garden.svg?v=3)
+![bonsai garden](docs/img/garden.svg?v=4)
 
 One plant per 30 minutes. Work is always 🌵, and each life tag has its own plant.
 
@@ -30,7 +30,7 @@ Check the sound: `bonsai test-ding`
 
 When the timer ends, it dings and asks if I really focused. Saying no, or stopping early with q, still logs the time, but nothing grows.
 
-![bonsai focus check](docs/img/focus.svg?v=2)
+![bonsai focus check](docs/img/focus.svg?v=3)
 
 ```sh
 bonsai start w 30         # work
